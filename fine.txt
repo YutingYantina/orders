@@ -1,0 +1,89 @@
+请基于以下上下文继续帮我落地一个本地 RAG 项目。先不要重复解释，等我贴出完整 mock data 项目结构后，按这份方案改字段映射并开始写脚本。
+
+【项目定位】
+- 数据安全优先：全本地、无 API、无 token。
+- 架构选型：不做纯自主 Agent（不依赖 1.5B 模型做 ReAct 循环），而是采用**“代码主导的确定性 RAG Workflow”**。将规划和调度交给 Python 代码，只让 Qwen2.5-1.5B 做阅读理解和总结，以兼顾小模型能力和执行效率。
+
+【硬约束】
+- 生成模型：Qwen2.5-1.5B-Instruct GGUF Q4_K_M，llama.cpp 本地推理。
+- 嵌入模型：Xenova/all-MiniLM-L6-v2（ONNX，约 22MB，RAGMill 默认）。
+- 向量库：RAGMill + SQLite，双库隔离：digest.db（事实层）、ontology.db（背景层）。
+- 格式统一：所有背景层 pptx/docx/pdf 先转 Markdown，kb_ontology/ 只放 .md。
+- 安装避坑：不要直接 pip install ragmill[chat]；llama-cpp-python 用 CPU 预编译 wheel 安装。
+
+【基于“Agent 五层架构”的 Pipeline 设计】
+
+■ 01 认知层（推理与规划）—— 用确定性路由代替大模型自主拆解
+- 建立 Query Router（router.py）：
+  - 捕获人名+日期（如“张三 2026-05-20”）→ 路由至【精确查询路径】。
+  - 捕获模糊语义/项目词（如“M3阶段进展”）→ 路由至【语义检索路径】。
+  - 时间代词（“昨天”、“上周”） → 由 Router 用 Python 换算成具体日期。
+
+■ 02 记忆层（双层记忆）—— 突破上下文硬约束
+- 短期记忆：维护最近 3 轮对话字典，拼接进 Prompt。
+- 长期记忆：digest.db 和 ontology.db，按需调用，防止变成一次性工具。
+
+■ 03 工具层（标准化）—— 接口明确、权限最小化
+- 定义内部函数而不依赖模型自动 Function Calling：
+  - `tool_fetch_digest(person_id, date)`：查本地文件或 SQLite。
+  - `tool_search_ontology(query)`：查背景库。
+  - 权限控制：所有工具只读，不提供任何修改或外部发送功能。
+
+■ 04 执行层（闭环）—— 用代码阈值代替模型反思
+- 流程：接收问题 → Router 决策 → 调工具检索 → 生成答案。
+- 反馈拦截：代码层判断检索结果的相似度得分（Score）。若低于阈值（如 0.6）或检索为空，直接返回“现有记录不足以回答”，切断错误传播，不强行让模型反思。
+
+■ 05 横切原则（质量保障）
+- 可观测：强制日志留痕。每次请求打印 `[Router] 路由去向`、`[Search] 召回文件名及得分`、`[LLM] 耗时`。出错时能定位是路由错误、检索未召回还是模型幻觉。
+- 可控制：高危操作拦截（本系统仅限查询，不支持对外发送）。
+- 可评估：建立黄金评估集（30-50题），上线前跑测，回答命中率 ≥ 70% 才允许交付。
+
+【数据清洗与构建 Pipeline 总览】
+Stage 0 配置：person_master.json、milestones.json、project_context.md。
+Stage 1 原始加载：读取 mock JSON，统一 schema；HTML 转纯文本；时间归为 Asia/Shanghai。
+Stage 2 分来源清洗：
+- Teams chat：丢系统/表情/纯收到；连续短消息合并；纯 URL 只留域名。
+- Calendar：丢 isPrivate、OOF、无参会人全天事件；参会人<2 降权。
+- Outlook：丢 no-reply/退信；同 thread 留首封完整正文+后续 preview。
+- Transcript：丢寒暄；同 speaker 合并；短会丢弃。
+Stage 3 身份映射：email/displayName → person_id，未匹配进 unmapped.log。
+Stage 4 上下文注入：关键词、日期区间关联 milestone_id 和 task_id。
+Stage 5A + 6 事实层：按 (person, date) 聚合，生成 m365_digest/{姓名}/{日期}.md，首行固定 `# 姓名 日期 工作摘要`，控制长度。
+Stage 5B 背景层：PPT/Folder 等转 Markdown，生成 project_task.md（结构化对应表）等。
+Stage 7 双库导入：分别指向 ontology.db 和 digest.db 导入。
+Stage 8 Chatbot 服务（FastAPI）：
+- 背景注入：每次必带 project_context.md 全文 + 语义检索 top-1~2 的 ontology 片段。
+- 精确查询（来自 Router）：直接按文件路径读取 m365_digest 对应 md。
+- 模糊查询：在 digest.db 语义检索 top-5~8 摘要块。
+- 调用本地 Qwen 生成，要求标注依据文件名。
+
+【目录结构】
+project/
+├── mock_raw/              # 原始 mock JSON
+├── config/                # person_master.json, milestones.json, project_context.md
+├── kb_raw/                # 原始 pptx/docx/pdf
+├── kb_ontology/           # 转换后的 .md 背景知识
+├── m365_digest/           # 每人每天摘要 .md
+├── models/                # Qwen2.5-1.5B-Instruct-Q4_K_M.gguf
+├── digest.db              # 事实层向量库
+├── ontology.db            # 背景层向量库
+├── eval/                  # golden_questions.jsonl（黄金集30-50题）
+├── logs/                  # 可观测性日志
+├── rejected.log
+├── unmapped.log
+└── chatbot/               # router.py（认知层）, app.py（接口）
+    
+【环境初始化】
+1. Python 3.9–3.12，建虚拟环境。
+2. pip install ragmill[embeddings]
+3. pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+4. 下载 Qwen GGUF 到 ./models。
+5. pip install rust_markdown_transformer
+6. 建好目录；RAGMILL_SQLITE_PATH 分别指向双库。
+
+【当前状态】
+我已有 mock data（JSON 文件）。你收到项目结构后：
+1. 输出字段映射表和清洗规则改造点。
+2. 编写 `router.py` 的确定性路由逻辑。
+3. 编写 Chatbot 的 FastAPI 服务，包含日志打点。
+4. 提供黄金集的构建建议。
